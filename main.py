@@ -3,6 +3,7 @@ RAG系统主程序
 """
 
 import os
+import re
 import sys
 import logging
 from pathlib import Path
@@ -246,38 +247,35 @@ class RAGLearningAssistant:
             print("📋 生成主题列表...")
             answer = self.generation_module.generate_list_answer(question, relevant_docs)
             return (answer, trace) if return_trace else answer
+
+        # 先保留精排后的命中片段，再用父文档补充背景。
+        context_docs = relevant_chunks + relevant_docs
+        print("✍️ 生成回答...")
+        if route_type == "detail":
+            if stream:
+                return self.generation_module.generate_step_by_step_answer_stream(question, context_docs)
+            answer = self.generation_module.generate_step_by_step_answer(question, context_docs)
         else:
-            # 详细/一般查询：调用 LLM 生成详细回答
-            print("✍️ 生成详细回答...")
-            if route_type == "detail":
-                if stream:
-                    return self.generation_module.generate_step_by_step_answer_stream(question, relevant_docs)
-                answer = self.generation_module.generate_step_by_step_answer(question, relevant_docs)
-            else:
-                if stream:
-                    return self.generation_module.generate_basic_answer_stream(question, relevant_docs)
-                answer = self.generation_module.generate_basic_answer(question, relevant_docs)
-            return (answer, trace) if return_trace else answer
+            if stream:
+                return self.generation_module.generate_basic_answer_stream(question, context_docs)
+            answer = self.generation_module.generate_basic_answer(question, context_docs)
+        return (answer, trace) if return_trace else answer
     
     def _route_query(self, query: str) -> str:
         """
-        查询路由（本地规则版）—— 替代 LLM 路由，省一次网络调用
-
-        根据关键词快速判断问题类型：
-        - list：盘点/列举类（"有哪些""几种""哪些"）
-        - detail：深挖某个概念/做法（"怎么做""为什么""如何""原理""区别"）
-        - general：其他（含"是什么"这类概念性问题）
-
-        权衡说明：规则路由比 LLM 路由少一次调用（省 1–3 秒），
-        且结果稳定可复现；学习问答的路由信号关键词明确，规则准确率足够高。
-        原 LLM 路由 query_router 仍保留在 generation 模块，可作备选。
+        只有寻找教程、章节或学习主题时，才走直接返回标题的路由。
+        询问方法、字段或步骤时，通过生成回答解释具体内容。
         """
         q = query.strip()
 
-        # 1. 盘点/列举类 → list
-        list_keywords = ['有哪些', '有几种', '几种', '哪些', '列举', '盘点',
-                         '多少种', '分类', '有哪些类型', '什么方式', '什么方法', '什么工具']
-        if any(kw in q for kw in list_keywords):
+        resource = r"(?:教程|学习资料|学习资源|主题|专题|章节)"
+        clause = r"[^，。？！；,.?!;\n]*"
+        end = r"\s*(?:[吗呢吧])?\s*[。？！.!?]*$"
+        if re.search(
+            rf"(?:推荐|想找|哪里有|有哪些|有什么|列出|列举|盘点){clause}{resource}{end}"
+            rf"|{resource}\s*(?:有哪些|有什么){end}"
+            rf"|(?:哪些|哪几篇|哪几章){resource}\s*(?:讲|介绍|涉及)", q
+        ):
             return 'list'
 
         # 2. 深挖概念/做法类 → detail
@@ -302,12 +300,13 @@ class RAGLearningAssistant:
         if len(q) < 4:
             return True
 
-        # 含指代词 → 缺上下文，需要改写
-        if any(w in q for w in ['这个', '那个', '它', '这', '那', '这块']):
+        # 开头的指代词可能缺少指向。后续指代通常已有题面提供的对象。
+        reference = r"(?:这个|那个|这些|那些|这块|那块|这段|那段|这是|那是|它)"
+        if re.match(rf"(?:请问[，,：:\s]*)?{reference}", q):
             return True
 
         # 明显宽泛、无主语 → 需要改写
-        if q in ['RAG', '检索', '向量', '生成', '向量数据库', '嵌入', '分块']:
+        if q.rstrip('？?。').casefold() in ['rag', '检索', '向量', '生成', '向量数据库', '嵌入', '分块']:
             return True
 
         # 其余视为明确 → 跳过改写，直接原查询检索
@@ -317,15 +316,12 @@ class RAGLearningAssistant:
         """
         从用户问题中提取元数据过滤条件（章节）
 
-        当问题命中某章节的关键词时，优先只在该章节内检索，
-        缩小检索空间、减少无关文档的噪声干扰。
-
-        采用"最长关键词优先"：多个关键词同时命中时，取更具体（更长）
-        的那个，避免"向量检索"里的"向量"误命中到向量章节。
+        优先使用用户明确指定的章节。未指定时，按最长命中关键词推断。
         """
         # (章节, 关键词列表)，关键词从具体到宽泛排列
         chapter_keywords = [
-            ('第4章·检索优化', ['混合检索', '倒数排名', '查询重写', '查询改写', 'text2sql', 'rerank', '重排', '查询构建', '检索']),
+            ('第4章·检索优化', ['混合检索', '倒数排名', '查询重写', '查询改写', 'text2sql', 'rerank', '重排',
+                              '查询构建', 'hyde', '假想答案', '假设文档', '假设性文档', '检索']),
             ('第3章·向量嵌入与向量库', ['多模态嵌入', '向量数据库', '索引优化', 'embedding', 'milvus', '嵌入', '向量']),
             ('第2章·数据加载与分块', ['数据加载', '文档加载', 'chunking', 'chunk', '分块', '切分']),
             ('第1章·RAG基础', ['什么是rag', 'rag简介', 'rag是什么', '环境准备', '入门']),
@@ -335,6 +331,15 @@ class RAGLearningAssistant:
             ('第8章·项目实战', ['项目', '实战', '架构', '部署', '环境']),
             ('第9章·GraphRAG', ['graphrag', '图谱rag', '图建模', 'routing', '路由']),
         ]
+
+        explicit = re.findall(r"第\s*([0-9０-９]+|[零〇一二三四五六七八九十百两]+)\s*章", query)
+        if explicit:
+            digits = str.maketrans("０１２３４５６７８９一二三四五六七八九", "0123456789123456789")
+            numbers = {value.translate(digits).lstrip("0") for value in explicit}
+            chapters = [chapter for chapter, _ in chapter_keywords if chapter[1] in numbers]
+            if chapters:
+                return {'chapter': chapters[0] if len(chapters) == 1 else chapters}
+            return {}
 
         q = query.lower()
 
