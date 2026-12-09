@@ -29,7 +29,7 @@ class RetrievalOptimizationModule:
         self.vectorstore = vectorstore
         self.chunks = chunks
         self.embeddings = embeddings
-        self.reranker = EmbeddingReranker(embeddings) if embeddings else None
+        self.reranker = EmbeddingReranker(embeddings, chunks) if embeddings else None
         self.setup_retrievers()
 
     def setup_retrievers(self):
@@ -71,10 +71,10 @@ class RetrievalOptimizationModule:
     
     def rerank_documents(self, query: str, documents: List[Document], top_n: Optional[int] = None) -> List[Document]:
         """
-        重排序精排：对候选文档按与 query 的嵌入相似度二次打分排序。
+        重排序精排：结合候选文档与查询的嵌入相似度和字面片段覆盖率。
 
         混合检索的 RRF 融合只做「排名合并」，不重新看内容匹配度；
-        本方法用嵌入模型对候选集精排，取最相关的 top_n 条。
+        本方法对候选集做内容相关性打分，取最相关的 top_n 条。
 
         Args:
             query: 查询文本

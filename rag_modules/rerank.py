@@ -2,8 +2,14 @@
 重排序模块
 """
 
+from collections import Counter, OrderedDict
+from math import fsum, log1p
+import re
+from threading import Lock
+from typing import List, Optional, Sequence
+from unicodedata import normalize
+
 import numpy as np
-from typing import List, Optional
 
 from langchain_core.documents import Document
 
@@ -13,16 +19,34 @@ class EmbeddingReranker:
 
     混合检索里的 RRF 融合只做「排名合并」：它只看每个文档在两路检索里
     排第几，不重新读文档内容和 query 的语义匹配度。本重排器用嵌入模型
-    把 query 和每个候选文档重新编码、算余弦相似度，按相似度从高到低
-    精排，弥补 RRF「只依赖排名、不依赖内容」的不足。
+    结合余弦相似度和查询字面片段覆盖率精排，让包含专业术语的证据块
+    在语义相近但术语不同的候选中得到适当加分。
 
     设计说明：
-    - 复用索引构建时的同一个嵌入模型，不额外加载模型、不额外占显存/内存。
+    - 复用索引构建时的嵌入模型。
+    - 进程内缓存重复命中的文档向量，新文本仍由当前模型编码。
     - 只在「召回阶段之后」对候选集精排（宽进严出），不改变召回逻辑。
     """
 
-    def __init__(self, embeddings):
+    _LEXICAL_WEIGHT = 0.20
+    _MAX_CACHED_VECTORS = 512
+    _WORD_SPANS = re.compile(r"[^\W\d_]+|[a-z0-9_]+")
+
+    def __init__(self, embeddings, corpus: Sequence[Document] = ()):
         self.embeddings = embeddings
+        self._corpus_size = len(corpus)
+        self._term_document_counts = Counter(
+            term for doc in corpus for term in self._trigrams(doc.page_content)
+        )
+        self._cache_capacity = min(len(corpus) or self._MAX_CACHED_VECTORS, self._MAX_CACHED_VECTORS)
+        self._document_vectors: OrderedDict[str, list[float]] = OrderedDict()
+        self._cache_lock = Lock()
+
+    @classmethod
+    def _trigrams(cls, text: str) -> set[str]:
+        """提取词内三字符片段，兼顾中文术语和英文标识符。"""
+        spans = cls._WORD_SPANS.findall(normalize("NFKC", text).casefold())
+        return {span[i:i + 3] for span in spans for i in range(len(span) - 2)}
 
     @staticmethod
     def _cosine(a, b) -> float:
@@ -33,9 +57,28 @@ class EmbeddingReranker:
             return 0.0
         return float(np.dot(a, b) / denom)
 
+    def _embed_candidates(self, documents: List[Document]) -> list[list[float]]:
+        texts = [doc.page_content for doc in documents]
+        unique_texts = dict.fromkeys(texts)
+        with self._cache_lock:
+            vectors = {
+                text: self._document_vectors[text]
+                for text in unique_texts
+                if text in self._document_vectors
+            }
+            missing = [text for text in unique_texts if text not in vectors]
+            if missing:
+                vectors.update(zip(missing, self.embeddings.embed_documents(missing), strict=True))
+            for text in unique_texts:
+                self._document_vectors[text] = vectors[text]
+                self._document_vectors.move_to_end(text)
+            while len(self._document_vectors) > self._cache_capacity:
+                self._document_vectors.popitem(last=False)
+        return [vectors[text] for text in texts]
+
     def rerank(self, query: str, documents: List[Document], top_n: Optional[int] = None) -> List[Document]:
         """
-        对候选文档按与 query 的余弦相似度重排。
+        对候选文档按语义相似度与字面覆盖率重排。
 
         Args:
             query: 查询文本
@@ -49,9 +92,19 @@ class EmbeddingReranker:
             return documents
 
         q_vec = self.embeddings.embed_query(query)
-        doc_vecs = self.embeddings.embed_documents([d.page_content for d in documents])
+        doc_vecs = self._embed_candidates(documents)
 
-        scored = [(self._cosine(q_vec, dv), d) for dv, d in zip(doc_vecs, documents)]
+        query_weights = {
+            term: log1p(self._corpus_size / (1 + self._term_document_counts[term]))
+            for term in self._trigrams(query)
+        }
+        total_weight = fsum(query_weights.values()) or 1.0
+        scored = []
+        for doc, vector in zip(documents, doc_vecs):
+            matched_terms = self._trigrams(doc.page_content) & query_weights.keys()
+            lexical_coverage = fsum(query_weights[term] for term in matched_terms) / total_weight
+            score = self._cosine(q_vec, vector) + self._LEXICAL_WEIGHT * lexical_coverage
+            scored.append((score, doc))
         scored.sort(key=lambda x: x[0], reverse=True)
 
         if top_n:

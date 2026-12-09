@@ -14,6 +14,24 @@ from langchain_core.output_parsers import StrOutputParser
 
 logger = logging.getLogger(__name__)
 
+ANSWER_PROMPT = ChatPromptTemplate.from_template("""
+你是 RAG（检索增强生成）学习助教。根据下面的教程资料回答问题。
+
+用户问题: {question}
+
+检索到的相关教程内容:
+{context}
+
+- 开头直接回答所问，覆盖所有答题点。核心结论引用支持它的【教程资料 N】。
+- 资料不足以确定所问事实时，先说明无法从现有资料得知，并指出具体缺少的信息。
+- 账户、实时状态和本机实测数据只能根据该对象的实际记录报告。缺少记录且用户只问结果时，用一两句话说明无法从现有资料得知，并指出哪份记录可以核实，然后结束回答。此时不要列操作步骤、命令、代码或示例数值。
+- 用户明确询问操作方法时，按需给操作说明。涉及计时的示例需核对原始单位和换算。
+- 如果需要补充教程之外的通用知识，请标明是补充内容。解释或示例的长度以回答所问为准。
+- {answer_style}
+
+回答:""")
+
+
 class GenerationIntegrationModule:
     """生成集成模块 - 负责LLM集成和回答生成"""
     
@@ -62,34 +80,8 @@ class GenerationIntegrationModule:
         Returns:
             生成的回答
         """
-        context = self._build_context(context_docs)
+        return self._answer_chain(context_docs).invoke(query)
 
-        prompt = ChatPromptTemplate.from_template("""
-你是一位专业的 RAG（检索增强生成）学习助教。请根据下面检索到的教程资料，用通俗易懂的语言回答学习者的问题。
-
-用户问题: {question}
-
-检索到的相关教程内容:
-{context}
-
-请遵守以下原则：
-- 优先依据上面给出的教程内容作答，不要凭空编造教程里没有的知识点
-- 如果教程内容不足以完整回答，请诚实说明"这部分资料里没有详细展开"，并给出你的补充理解
-- 回答要条理清晰，适合正在学习 RAG 的新手理解
-
-回答:""")
-
-        # 使用LCEL构建链
-        chain = (
-            {"question": RunnablePassthrough(), "context": lambda _: context}
-            | prompt
-            | self.llm
-            | StrOutputParser()
-        )
-
-        response = chain.invoke(query)
-        return response
-    
     def generate_step_by_step_answer(self, query: str, context_docs: List[Document]) -> str:
         """
         生成分步骤回答
@@ -101,47 +93,21 @@ class GenerationIntegrationModule:
         Returns:
             分步骤的详细回答
         """
+        return self._answer_chain(context_docs, detailed=True).invoke(query)
+
+    def _answer_chain(self, context_docs: List[Document], *, detailed: bool = False):
         context = self._build_context(context_docs)
-
-        prompt = ChatPromptTemplate.from_template("""
-你是一位专业的 RAG（检索增强生成）学习助教。请根据检索到的教程资料，为学习者深入讲解某个概念或技术点。
-
-用户问题: {question}
-
-检索到的相关教程内容:
-{context}
-
-请围绕问题把概念讲透，建议包含以下部分（可根据实际内容调整）：
-
-## 🎯 一句话理解
-[用一句话概括这个概念的直观理解]
-
-## 🧩 核心原理
-[讲清楚它是什么、怎么工作，尽量用类比帮助理解]
-
-## 🔧 在 RAG 中的作用 / 做法
-[它在完整 RAG 流程中处于哪一步、解决什么问题、常见做法]
-
-## 💡 易错点 / 补充
-[仅当教程或你的理解中有值得提醒的点时包含，可省略]
-
-注意：
-- 严格以教程内容为准，不要编造教程里没有的细节
-- 教程没讲到的点要如实说明，再补充自己的理解
-- 语气亲切、结构化，适合自学
-
-回答:""")
-
-        chain = (
+        if detailed:
+            style = "讲清所问的原理、关键步骤或边界条件。多步操作可用列表，示例在能帮助理解时再给。"
+        else:
+            style = "短问简答，优先用一小段或按题目要求列点，保留得出结论所需的条件。"
+        return (
             {"question": RunnablePassthrough(), "context": lambda _: context}
-            | prompt
+            | ANSWER_PROMPT.partial(answer_style=style)
             | self.llm
             | StrOutputParser()
         )
 
-        response = chain.invoke(query)
-        return response
-    
     def query_rewrite(self, query: str) -> str:
         """
         智能查询重写 - 让大模型判断是否需要重写查询
@@ -285,32 +251,7 @@ class GenerationIntegrationModule:
         Yields:
             生成的回答片段
         """
-        context = self._build_context(context_docs)
-
-        prompt = ChatPromptTemplate.from_template("""
-你是一位专业的 RAG（检索增强生成）学习助教。请根据下面检索到的教程资料，用通俗易懂的语言回答学习者的问题。
-
-用户问题: {question}
-
-检索到的相关教程内容:
-{context}
-
-请遵守以下原则：
-- 优先依据上面给出的教程内容作答，不要凭空编造教程里没有的知识点
-- 如果教程内容不足以完整回答，请诚实说明"这部分资料里没有详细展开"，并给出你的补充理解
-- 回答要条理清晰，适合正在学习 RAG 的新手理解
-
-回答:""")
-
-        chain = (
-            {"question": RunnablePassthrough(), "context": lambda _: context}
-            | prompt
-            | self.llm
-            | StrOutputParser()
-        )
-
-        for chunk in chain.stream(query):
-            yield chunk
+        yield from self._answer_chain(context_docs).stream(query)
 
     def generate_step_by_step_answer_stream(self, query: str, context_docs: List[Document]):
         """
@@ -323,87 +264,45 @@ class GenerationIntegrationModule:
         Yields:
             详细步骤回答片段
         """
-        context = self._build_context(context_docs)
-
-        prompt = ChatPromptTemplate.from_template("""
-你是一位专业的 RAG（检索增强生成）学习助教。请根据检索到的教程资料，为学习者深入讲解某个概念或技术点。
-
-用户问题: {question}
-
-检索到的相关教程内容:
-{context}
-
-请围绕问题把概念讲透，建议包含以下部分（可根据实际内容调整）：
-
-## 🎯 一句话理解
-[用一句话概括这个概念的直观理解]
-
-## 🧩 核心原理
-[讲清楚它是什么、怎么工作，尽量用类比帮助理解]
-
-## 🔧 在 RAG 中的作用 / 做法
-[它在完整 RAG 流程中处于哪一步、解决什么问题、常见做法]
-
-## 💡 易错点 / 补充
-[仅当教程或你的理解中有值得提醒的点时包含，可省略]
-
-注意：
-- 严格以教程内容为准，不要编造教程里没有的细节
-- 教程没讲到的点要如实说明，再补充自己的理解
-- 语气亲切、结构化，适合自学
-
-回答:""")
-
-        chain = (
-            {"question": RunnablePassthrough(), "context": lambda _: context}
-            | prompt
-            | self.llm
-            | StrOutputParser()
-        )
-
-        for chunk in chain.stream(query):
-            yield chunk
+        yield from self._answer_chain(context_docs, detailed=True).stream(query)
 
     def _build_context(self, docs: List[Document], max_length: int = 8000) -> str:
         """
         构建上下文字符串
 
         Args:
-            docs: 文档列表
-            max_length: 最大长度（超出部分按文档粒度截断，保证至少放入第一个文档）
+            docs: 按生成优先级排列的资料，命中子块在前，父文档在后
+            max_length: 上下文字符上限，含资料标记和分隔符
 
         Returns:
             格式化的上下文字符串
         """
         if not docs:
             return "暂无相关教程资料。"
-        
+
+        divider = "\n" + "=" * 50 + "\n"
+        truncated = "\n...(内容过长已截断)"
         context_parts = []
-        current_length = 0
-        
+        remaining = max_length
+
         for i, doc in enumerate(docs, 1):
-            # 添加元数据信息
             metadata_info = f"【教程资料 {i}】"
             if 'doc_title' in doc.metadata:
                 metadata_info += f" {doc.metadata['doc_title']}"
             if 'chapter' in doc.metadata:
                 metadata_info += f" | 章节: {doc.metadata['chapter']}"
-            
-            # 构建文档文本
-            doc_text = f"{metadata_info}\n{doc.page_content}\n"
-            
-            # 剩余可用空间
-            remaining = max_length - current_length
-            if remaining <= 0:
-                # 空间已满，跳过后续文档
+
+            header = f"{divider}{metadata_info}\n"
+            content = f"{doc.page_content}\n"
+            available = remaining - len(header)
+            if available <= 0:
                 break
-            
-            # 单个文档过长时截断，而不是丢弃整个文档
-            if len(doc_text) > remaining:
-                doc_text = doc_text[:remaining] + "\n...(内容过长已截断)"
-            
-            context_parts.append(doc_text)
-            current_length += len(doc_text)
-        
-        divider = "\n" + "="*50 + "\n"
-        return divider + divider.join(context_parts)
+            if len(content) > available:
+                if available > len(truncated):
+                    context_parts.append(header + content[:available - len(truncated)] + truncated)
+                break
+
+            context_parts.append(header + content)
+            remaining -= len(header) + len(content)
+
+        return "".join(context_parts)
